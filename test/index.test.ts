@@ -416,3 +416,127 @@ describe("EventClaim", () => {
     expect(await claim.claim()).toBe(true);
   });
 });
+
+describe("review routine", () => {
+  const FIRE_URL = "https://api.anthropic.com/v1/claude_code/routines/trig_01ABC/fire";
+  const withRoutine = (extra: Partial<Env> = {}): Env => ({
+    ...env,
+    ROUTINE_FIRE_URL: FIRE_URL,
+    ROUTINE_FIRE_TOKEN: "sk-ant-oat01-test",
+    ...extra,
+  });
+
+  /** GitHub and Gerrit as in `github`, plus the routine's endpoint answering `statuses` in turn. */
+  function withFire(statuses: number[], kind?: string, uploader = "maintainer") {
+    const base = github(204, uploader, kind);
+    let n = 0;
+    return vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url) === FIRE_URL) {
+        const status = statuses[Math.min(n++, statuses.length - 1)];
+        return status === 200
+          ? Response.json({ type: "routine_fire", claude_code_session_id: "session_1", claude_code_session_url: "https://claude.ai/code/session_1" })
+          : Response.json({ type: "error", error: { type: "x", message: "no" } }, { status });
+      }
+      return base(url, init);
+    });
+  }
+
+  function fireCalls(fetchImpl: ReturnType<typeof withFire>) {
+    return fetchImpl.mock.calls.filter(([u]) => String(u) === FIRE_URL) as unknown as [string, RequestInit][];
+  }
+
+  it("fires the routine for a trusted patch set with only confirmed fields, and still dispatches CI", async () => {
+    const fetchImpl = withFire([200], "REWORK");
+    const d = deps(fetchImpl);
+    await handle(post("/gerrit/s3cret", event), withRoutine(), d);
+    await d.settled();
+    expect(d.logs).toEqual([
+      "started the review of change 7,1 (patchset-created): https://claude.ai/code/session_1",
+      "dispatched go-valkyrie/vali-scheme change 7,1 (patchset-created)",
+    ]);
+    const [[, init]] = fireCalls(fetchImpl);
+    const headers = init.headers as Record<string, string>;
+    expect(headers.Authorization).toBe("Bearer sk-ant-oat01-test");
+    expect(headers["anthropic-version"]).toBeDefined();
+    expect(JSON.parse(init.body as string).text).toBe(
+      [
+        "Review Gerrit change 7, patch set 1, of go-valkyrie/vali-scheme.",
+        "CHANGE=7",
+        "PATCHSET=1",
+        "REVISION=0123456789abcdef0123456789abcdef01234567",
+        "PROJECT=go-valkyrie/vali-scheme",
+        "KIND=REWORK",
+        "URL=https://review.gerrithub.io/c/go-valkyrie/vali-scheme/+/7/1",
+      ].join("\n"),
+    );
+  });
+
+  it("does nothing when no routine is configured", async () => {
+    const fetchImpl = withFire([200]);
+    const d = deps(fetchImpl);
+    await handle(post("/gerrit/s3cret", event), env, d);
+    await d.settled();
+    expect(fireCalls(fetchImpl)).toHaveLength(0);
+  });
+
+  it("skips trivial rebases and unchanged uploads", async () => {
+    for (const kind of ["TRIVIAL_REBASE", "NO_CHANGE"]) {
+      const fetchImpl = withFire([200], kind);
+      const d = deps(fetchImpl);
+      await handle(post("/gerrit/s3cret", event), withRoutine(), d);
+      await d.settled();
+      expect(fireCalls(fetchImpl)).toHaveLength(0);
+      expect(calls(fetchImpl, "/dispatches")).toBe(1);
+      expect(d.logs[0]).toBe(`not reviewing change 7,1 (patchset-created): Gerrit calls it ${kind}`);
+    }
+  });
+
+  it("doesn't fire for a recheck, which may be an untrusted uploader's code", async () => {
+    const fetchImpl = withFire([200], undefined, "stranger");
+    const d = deps(fetchImpl);
+    await handle(post("/gerrit/s3cret", recheck(1000)), withRoutine(), d);
+    await d.settled();
+    expect(calls(fetchImpl, "/dispatches")).toBe(1);
+    expect(fireCalls(fetchImpl)).toHaveLength(0);
+  });
+
+  it("doesn't fire for an untrusted uploader Gerrit names", async () => {
+    const fetchImpl = withFire([200], undefined, "stranger");
+    const d = deps(fetchImpl);
+    await handle(post("/gerrit/s3cret", event), withRoutine(), d);
+    await d.settled();
+    expect(fireCalls(fetchImpl)).toHaveLength(0);
+    expect(calls(fetchImpl, "/dispatches")).toBe(0);
+  });
+
+  it("retries only answers that made no session", async () => {
+    const busy = withFire([503, 429, 200]);
+    const d = deps(busy);
+    await handle(post("/gerrit/s3cret", event), withRoutine(), d);
+    await d.settled();
+    expect(fireCalls(busy)).toHaveLength(3);
+    expect(d.logs).toContain("started the review of change 7,1 (patchset-created): https://claude.ai/code/session_1");
+
+    const broken = withFire([500, 200]);
+    const e = deps(broken);
+    await handle(post("/gerrit/s3cret", event), withRoutine(), e);
+    await e.settled();
+    expect(fireCalls(broken)).toHaveLength(1);
+    expect(e.logs).toEqual([
+      "could not start the review of change 7,1 (patchset-created): the routine's endpoint returned 500",
+      "dispatched go-valkyrie/vali-scheme change 7,1 (patchset-created)",
+    ]);
+  });
+
+  it("refuses to send the token anywhere but Anthropic's fire endpoint", async () => {
+    for (const url of ["https://evil.example/v1/claude_code/routines/trig_1/fire", "http://api.anthropic.com/v1/claude_code/routines/trig_1/fire", "https://api.anthropic.com/v1/messages"]) {
+      const fetchImpl = withFire([200]);
+      const d = deps(fetchImpl);
+      await handle(post("/gerrit/s3cret", event), withRoutine({ ROUTINE_FIRE_URL: url }), d);
+      await d.settled();
+      expect(fetchImpl.mock.calls.some(([u]) => String(u) === url)).toBe(false);
+      expect(d.logs[0]).toMatch(/^not reviewing change 7,1/);
+      expect(calls(fetchImpl, "/dispatches")).toBe(1);
+    }
+  });
+});

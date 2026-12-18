@@ -33,6 +33,11 @@ compatibility_date = "2026-11-01"
 #   MUSE_TOKEN_TTL_SECONDS 1800 (ephemeral token lifetime, at most 3600)
 #   GITHUB_WEBHOOK_SECRET  verifies the workflow_job webhook's HMAC signature
 #
+# Optional, to have a Claude Code routine review each new patch set from a
+# trusted uploader (src/routine.ts); both unset, and nothing is fired:
+#   ROUTINE_FIRE_URL       the routine's fire URL, https://api.anthropic.com/v1/claude_code/routines/trig_.../fire
+#   ROUTINE_FIRE_TOKEN     its API token (sk-ant-oat01-...), shown once when you add the API trigger
+#
 # For local development, put them in .dev.vars (gitignored).
 
 # The Worker reports what it did with each webhook event in its logs; keep them.
