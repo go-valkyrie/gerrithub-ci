@@ -31,6 +31,9 @@
 // POST /review
 //   Like /vote, but posts review markdown to Gerrit, adding Code-Review +1
 //   only when asked.
+//
+// Optionally, each new patch set from a trusted uploader also fires a
+// Claude Code routine that reviews it (src/routine.ts).
 
 import { sameBytes, utf8 } from "./encoding";
 import { decide, type GerritEvent, type Policy, type Target } from "./gerrit";
@@ -52,6 +55,7 @@ import {
   type MuseTokensClient,
 } from "./muse";
 import { NO_REVIEW_KINDS, confirmChange, fetchChange } from "./verify";
+import { RoutineBusy, fireRoutine, routineFrom, routineText } from "./routine";
 import { TokenError, verifyGithubToken, type GithubClaims } from "./oidc";
 import { openTicket, signTicket, type Ticket } from "./ticket";
 
@@ -98,6 +102,9 @@ export interface Env {
   MUSE_TOKEN_TTL_SECONDS?: string;
   /** Signs GitHub's workflow_job webhook (X-Hub-Signature-256). Unset, and it answers 404. */
   GITHUB_WEBHOOK_SECRET?: string;
+  /** A Claude Code routine's fire URL and API token. Both set, and trusted patch sets are reviewed. */
+  ROUTINE_FIRE_URL?: string;
+  ROUTINE_FIRE_TOKEN?: string;
 }
 
 type Fetch = typeof fetch;
@@ -270,6 +277,7 @@ async function confirmAndDispatch(env: Env, policy: Policy, event: GerritEvent, 
     // Gerrit's change kind travels in the ticket, so the review job can tell
     // a trivial rebase from new code without Gerrit credentials of its own.
     const kind = change.revisions?.[target.revision]?.kind;
+    await fireReview(env, target, kind, label, deps);
     await withRetries("dispatching to GitHub", deps, async () => {
       const response = await dispatch(env, repo, target, kind, deps);
       if (!response.ok) {
@@ -283,6 +291,39 @@ async function confirmAndDispatch(env: Env, policy: Policy, event: GerritEvent, 
     deps.log(`dispatched ${repo} ${label}`);
   } catch (e) {
     deps.log(`failed ${label}: ${(e as Error).message}`);
+  }
+}
+
+/**
+ * Fires the review routine for a trusted uploader's new patch set, if one is
+ * configured and the patch set has new code. Reports to the logs and never
+ * throws: a failed review mustn't stop CI.
+ */
+async function fireReview(env: Env, target: Target, kind: string | undefined, label: string, deps: Deps): Promise<void> {
+  if (!env.ROUTINE_FIRE_URL && !env.ROUTINE_FIRE_TOKEN) return;
+  const routine = routineFrom(env.ROUTINE_FIRE_URL, env.ROUTINE_FIRE_TOKEN);
+  if (!routine) {
+    deps.log(`not reviewing ${label}: ROUTINE_FIRE_URL and ROUTINE_FIRE_TOKEN must both be set, the URL a routine's fire URL on api.anthropic.com`);
+    return;
+  }
+  if (target.trigger !== "patchset-created") return;
+  if (kind && NO_REVIEW_KINDS.has(kind)) {
+    deps.log(`not reviewing ${label}: Gerrit calls it ${kind}`);
+    return;
+  }
+  try {
+    const session = await withRetries("firing the review routine", deps, async () => {
+      try {
+        return await fireRoutine(routine, routineText(target, gerritUrl(env), kind), deps.fetch);
+      } catch (e) {
+        // Only an answer that says no session was made is safe to retry.
+        if (e instanceof RoutineBusy) throw e;
+        throw new Permanent((e as Error).message);
+      }
+    });
+    deps.log(`started the review of ${label}: ${session}`);
+  } catch (e) {
+    deps.log(`could not start the review of ${label}: ${(e as Error).message}`);
   }
 }
 

@@ -84,6 +84,22 @@ To use it, set `LLM_API_KEY` (and `GITHUB_WEBHOOK_SECRET`, plus a webhook on the
             --data @- "$WORKER/review"
 ```
 
+## Claude Code review (optional)
+
+The Worker can start a [Claude Code routine](https://code.claude.com/docs/en/routines) for each new patch set, to review it and post the review to Gerrit. A routine is a saved Claude Code session on claude.ai (a prompt, a repository and an environment) that [can be started over HTTP](https://platform.claude.com/docs/en/api/claude-code/routines-fire) with a token that can start that routine and do nothing else.
+
+- **What fires it:** a new patch set from a trusted uploader, once Gerrit has confirmed it, unless Gerrit calls it `TRIVIAL_REBASE` or `NO_CHANGE`. A `recheck` never fires it: the routine's session can post to Gerrit as the bot account, so a stranger's code doesn't get one just because a maintainer asked for CI.
+- **What it sends:** only what Gerrit confirmed, one value per line after a sentence naming the change: `CHANGE`, `PATCHSET`, `REVISION`, `PROJECT`, `KIND` and `URL`, the patch set's page. Never the commit message or anything else the uploader wrote.
+- **Retries:** the endpoint has no idempotency key, so the Worker retries only a `429` or `503`, which made no session. Any other failure is logged and dropped; CI is dispatched either way.
+- **The token** goes only to `https://api.anthropic.com/v1/claude_code/routines/<id>/fire`; a `ROUTINE_FIRE_URL` anywhere else is refused, and logged.
+
+The review itself, and how it is posted, is the routine's business: the Worker only starts it. To set it up, create the routine at [claude.ai/code/routines](https://claude.ai/code/routines), add an **API** trigger to it and generate its token, then:
+
+```sh
+npx wrangler secret put ROUTINE_FIRE_URL     # the URL the API trigger shows
+npx wrangler secret put ROUTINE_FIRE_TOKEN   # its token, shown once
+```
+
 ## Set up
 
 1. **Create a GitHub App** to send the dispatches, under Settings → Developer settings → GitHub Apps.
